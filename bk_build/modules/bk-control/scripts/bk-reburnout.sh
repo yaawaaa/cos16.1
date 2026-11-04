@@ -485,6 +485,10 @@ reb_tune_audio()
 			esac
 		done
 	done
+	for REB_BT_PID in $(pidof com.android.bluetooth android.hardware.bluetooth.audio-service android.hardware.bluetooth@1.0-service android.hardware.bluetooth@1.1-service 2>/dev/null); do
+		[ -d "/proc/$REB_BT_PID/task" ] || continue
+		taskset -p ff "$REB_BT_PID" >/dev/null 2>&1 || true
+	done
 }
 
 reb_widget_boost_tick()
