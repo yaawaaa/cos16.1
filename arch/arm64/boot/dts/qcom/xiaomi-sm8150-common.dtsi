@@ -53,6 +53,7 @@
 
 &qupv3_se13_4uart {
 	status = "ok";
+	qcom,auto-suspend-disable;
 };
 
 &qupv3_se3_spi {

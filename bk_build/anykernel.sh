@@ -44,6 +44,9 @@ cd "$home";
 # Keep recovery selection under the bootloader's force_normal_boot property.
 patch_cmdline androidboot.force_normal_boot ""
 patch_prop "$ramdisk/prop.default" ro.mi.os.custfeatureresolve true;
+patch_prop "$ramdisk/prop.default" persist.bluetooth.a2dp_offload.disabled true;
+patch_prop "$ramdisk/prop.default" persist.vendor.bt.a2dp.offload_cap false;
+patch_prop "$ramdisk/prop.default" persist.bluetooth.avrcpversion avrcp14;
 
 write_boot;
 
