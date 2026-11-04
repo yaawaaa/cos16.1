@@ -35,9 +35,8 @@ static void xiaomi_keyboard_reset(void)
 
 static void xiaomi_keyboard_connected_notify(struct xiaomi_keyboard_data *data)
 {
-	if (!data->pdata->generic_input)
-		sysfs_notify(&data->pdev->dev.kobj, NULL,
-			     "xiaomi_keyboard_conn_status");
+	sysfs_notify(&data->pdev->dev.kobj, NULL,
+		     "xiaomi_keyboard_conn_status");
 	sysfs_notify(&data->pdev->dev.kobj, NULL,
 		     "xiaomi_keyboard_connected");
 }
@@ -122,7 +121,7 @@ static ssize_t xiaomi_keyboard_conn_status_store(struct device *dev,
 }
 
 static DEVICE_ATTR(xiaomi_keyboard_conn_status,
-		   S_IRUGO | S_IWUSR | S_IWGRP,
+		   0666,
 		   xiaomi_keyboard_conn_status_show,
 		   xiaomi_keyboard_conn_status_store);
 
@@ -161,7 +160,7 @@ static ssize_t xiaomi_keyboard_enabled_store(struct device *dev,
 }
 
 static DEVICE_ATTR(xiaomi_keyboard_enabled,
-		   S_IRUGO | S_IWUSR | S_IWGRP,
+		   0666,
 		   xiaomi_keyboard_enabled_show,
 		   xiaomi_keyboard_enabled_store);
 
@@ -187,6 +186,7 @@ static const struct attribute_group xiaomi_keyboard_attr_group = {
 };
 
 static struct attribute *xiaomi_keyboard_generic_attrs[] = {
+	&dev_attr_xiaomi_keyboard_conn_status.attr,
 	&dev_attr_xiaomi_keyboard_enabled.attr,
 	&dev_attr_xiaomi_keyboard_connected.attr,
 	NULL,
