@@ -76,12 +76,4 @@ printf '%s\n' "$!" > "$BK_KEYBOARD_PID_FILE"
     for bl_fc in /sys/class/backlight/*/full_current /sys/devices/platform/soc/*/*i2c/i2c-*/*-0011/full_current; do
         [ -f "$bl_fc" ] && echo 249 > "$bl_fc" 2>/dev/null || true
     done
-    # Stabilize Bluetooth audio: disable A2DP offload, force AVRCP 1.4, whitelist from doze/freezer
-    resetprop -n persist.bluetooth.a2dp_offload.disabled true 2>/dev/null || true
-    resetprop -n persist.bluetooth.bluetooth_audio_hal.disabled true 2>/dev/null || true
-    resetprop -n persist.vendor.bt.a2dp.offload_cap false 2>/dev/null || true
-    resetprop -n persist.vendor.bt.a2dp_offload_cap false 2>/dev/null || true
-    resetprop -n persist.bluetooth.avrcpversion avrcp14 2>/dev/null || true
-    dumpsys deviceidle whitelist +com.android.bluetooth 2>/dev/null || true
-    dumpsys deviceidle whitelist +com.oplus.wirelesssettings 2>/dev/null || true
 ) &

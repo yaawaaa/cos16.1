@@ -60,15 +60,3 @@ setup_miui_keyboard
 setup_ufs_io
 setup_extphone_stub
 "$MODDIR/scripts/bk-zram-writeback.sh"
-setup_bluetooth_stabilization()
-{
-	# Disable A2DP hardware offload to eliminate DSP timeout / audio HAL disconnects on ported ROMs
-	resetprop -n persist.bluetooth.a2dp_offload.disabled true 2>/dev/null || true
-	resetprop -n persist.bluetooth.bluetooth_audio_hal.disabled true 2>/dev/null || true
-	resetprop -n persist.vendor.bt.a2dp.offload_cap false 2>/dev/null || true
-	resetprop -n persist.vendor.bt.a2dp_offload_cap false 2>/dev/null || true
-	# Force rock-solid AVRCP 1.4 for Anker Soundcore / external speakers
-	resetprop -n persist.bluetooth.avrcpversion avrcp14 2>/dev/null || true
-}
-
-setup_bluetooth_stabilization
