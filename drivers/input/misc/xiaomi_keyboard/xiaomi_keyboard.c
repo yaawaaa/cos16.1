@@ -121,7 +121,7 @@ static ssize_t xiaomi_keyboard_conn_status_store(struct device *dev,
 }
 
 static DEVICE_ATTR(xiaomi_keyboard_conn_status,
-		   0666,
+		   0664,
 		   xiaomi_keyboard_conn_status_show,
 		   xiaomi_keyboard_conn_status_store);
 
@@ -160,7 +160,7 @@ static ssize_t xiaomi_keyboard_enabled_store(struct device *dev,
 }
 
 static DEVICE_ATTR(xiaomi_keyboard_enabled,
-		   0666,
+		   0664,
 		   xiaomi_keyboard_enabled_show,
 		   xiaomi_keyboard_enabled_store);
 
