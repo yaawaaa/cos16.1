@@ -634,10 +634,6 @@ And public attribution of xiaomi platforms(like J20S and so and)
 	qcom,platform-reset-gpio = <&tlmm 6 0>;
 };
 
-&qupv3_se13_4uart {
-	qcom,auto-suspend-disable;
-};
-
 &red_led {
 	label = "white";
 };

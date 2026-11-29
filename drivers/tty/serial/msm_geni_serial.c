@@ -597,17 +597,8 @@ static int msm_geni_serial_ioctl(struct uart_port *uport, unsigned int cmd,
 	struct msm_geni_serial_port *port = GET_DEV_PORT(uport);
 	int ret = -ENOIOCTLCMD;
 
-	if (port->pm_auto_suspend_disable) {
-		switch (cmd) {
-		case TIOCPMGET:
-		case TIOCPMPUT:
-			return 0;
-		case TIOCPMACT:
-			return 1;
-		default:
-			return -ENOIOCTLCMD;
-		}
-	}
+	if (port->pm_auto_suspend_disable)
+		return ret;
 
 	switch (cmd) {
 	case TIOCPMGET: {
@@ -3394,14 +3385,6 @@ static int msm_geni_serial_probe(struct platform_device *pdev)
 	dev_port->pm_auto_suspend_disable =
 		of_property_read_bool(pdev->dev.of_node,
 		"qcom,auto-suspend-disable");
-
-	/*
-	 * Bluetooth HSUART (hsuart0) requires sustained clock stability
-	 * to prevent frame drops, wake-edge corruption, and periodic
-	 * link supervision timeouts on Bluetooth headsets.
-	 */
-	if (of_alias_get_id(pdev->dev.of_node, "hsuart") == 0)
-		dev_port->pm_auto_suspend_disable = true;
 
 	if (is_console) {
 		dev_port->handle_rx = handle_rx_console;
