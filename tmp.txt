@@ -1,0 +1,4 @@
+static DEVICE_ATTR(xiaomi_keyboard_conn_status,
+		   S_IRUGO | S_IWUSR,
+		   xiaomi_keyboard_conn_status_show,
+		   xiaomi_keyboard_conn_status_store);
