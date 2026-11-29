@@ -1301,6 +1301,10 @@ struct hdd_adapter {
 	struct net_device *dev;
 
 	enum QDF_OPMODE device_mode;
+	/* Unassociated STA used only to tag monitor-mode WMI transmissions. */
+	bool is_monitor_injection;
+	bool monitor_injection_ready;
+	atomic_t monitor_inject_ops;
 
 	/** IPv4 notifier callback for handling ARP offload on change in IP */
 	struct work_struct ipv4_notifier_work;

@@ -18030,6 +18030,10 @@ static int __wlan_hdd_cfg80211_change_iface(struct wiphy *wiphy,
 
 	hdd_enter();
 
+	/* Userspace must not change the injection STA's interface role. */
+	if (adapter->is_monitor_injection)
+		return -EOPNOTSUPP;
+
 	if (QDF_GLOBAL_FTM_MODE == hdd_get_conparam()) {
 		hdd_err("Command not allowed in FTM mode");
 		return -EINVAL;

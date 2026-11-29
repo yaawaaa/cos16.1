@@ -28,7 +28,11 @@
 #include <wlan_hdd_includes.h>
 #include <cds_api.h>
 #include <cds_sched.h>
+#include "wlan_hdd_frame_inject.h"
+#include "../../wma/inc/wma_frame_inject.h"
+#include <linux/atomic.h>
 #include <linux/cpu.h>
+#include <linux/wait.h>
 #include <linux/etherdevice.h>
 #include <linux/firmware.h>
 #include <wlan_hdd_tx_rx.h>
@@ -2451,6 +2455,11 @@ static void hdd_mon_mode_ether_setup(struct net_device *dev)
 	dev->type               = ARPHRD_IEEE80211_RADIOTAP;
 	dev->hard_header_len    = ETH_HLEN;
 	dev->mtu                = ETH_DATA_LEN;
+	/* Packet sockets account for radiotap as well as the raw frame. */
+	if (cds_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {
+		dev->mtu = 8192;
+		dev->max_mtu = 8192;
+	}
 	dev->addr_len           = ETH_ALEN;
 	dev->tx_queue_len       = 1000; /* Ethernet wants good queues */
 	dev->flags              = IFF_BROADCAST|IFF_MULTICAST;
@@ -2460,6 +2469,10 @@ static void hdd_mon_mode_ether_setup(struct net_device *dev)
 }
 
 #ifdef FEATURE_MONITOR_MODE_SUPPORT
+static int hdd_inject_start(struct hdd_context *hdd_ctx);
+static void hdd_inject_stop(struct hdd_context *hdd_ctx);
+static void hdd_mon_start_tx(struct hdd_adapter *adapter);
+
 /**
  * __hdd__mon_open() - HDD Open function
  * @dev: Pointer to net_device structure
@@ -2506,6 +2519,18 @@ static int __hdd_mon_open(struct net_device *dev)
 
 	if (!ret)
 		ret = hdd_enable_monitor_mode(dev);
+
+	/* Adapter creation can sleep and requires RTNL: never do it in xmit. */
+	if (!ret && con_mode == QDF_GLOBAL_MONITOR_MODE) {
+		ret = hdd_inject_start(hdd_ctx);
+		if (ret) {
+			hdd_stop_adapter(hdd_ctx, adapter);
+			hdd_deinit_adapter(hdd_ctx, adapter, true);
+			clear_bit(DEVICE_IFACE_OPENED, &adapter->event_flags);
+			return ret;
+		}
+		hdd_mon_start_tx(adapter);
+	}
 
 	return ret;
 }
@@ -3708,6 +3733,11 @@ static int __hdd_stop(struct net_device *dev)
 	 * Notice that hdd_stop_adapter is requested not to close the session
 	 * That is intentional to be able to scan if it is a STA/P2P interface
 	 */
+	/* An ordinary monitor down/up must also release/recreate its TX STA. */
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+	if (adapter->device_mode == QDF_MONITOR_MODE)
+		hdd_inject_stop(hdd_ctx);
+#endif
 	hdd_stop_adapter(hdd_ctx, adapter);
 
 	/* DeInit the adapter. This ensures datapath cleanup as well */
@@ -4225,11 +4255,212 @@ static const struct net_device_ops wlan_drv_ops = {
 };
 
 #ifdef FEATURE_MONITOR_MODE_SUPPORT
-/* Monitor mode net_device_ops, doesnot Tx and most of operations. */
+static DECLARE_WAIT_QUEUE_HEAD(hdd_inject_tx_wq);
+
+static struct hdd_adapter *
+hdd_find_inject_adapter_locked(struct hdd_context *hdd_ctx)
+{
+	struct hdd_adapter *adapter;
+
+	for (hdd_get_front_adapter_no_lock(hdd_ctx, &adapter); adapter;
+	     hdd_get_next_adapter_no_lock(hdd_ctx, adapter, &adapter)) {
+		if (adapter->is_monitor_injection)
+			return adapter;
+	}
+	return NULL;
+}
+
+/* Return a referenced netdev, so concurrent interface inspection is safe. */
+static struct hdd_adapter *hdd_inject_get_adapter(struct hdd_context *hdd_ctx)
+{
+	struct hdd_adapter *adapter;
+
+	qdf_spin_lock_bh(&hdd_ctx->hdd_adapter_lock);
+	adapter = hdd_find_inject_adapter_locked(hdd_ctx);
+	if (adapter)
+		dev_hold(adapter->dev);
+	qdf_spin_unlock_bh(&hdd_ctx->hdd_adapter_lock);
+	return adapter;
+}
+
+/* Acquire an in-flight TX ref so teardown waits until WMI submission ends. */
+static struct hdd_adapter *hdd_inject_tx_acquire(struct hdd_context *hdd_ctx)
+{
+	struct hdd_adapter *adapter;
+
+	qdf_spin_lock_bh(&hdd_ctx->hdd_adapter_lock);
+	adapter = hdd_find_inject_adapter_locked(hdd_ctx);
+	if (adapter && READ_ONCE(adapter->monitor_injection_ready)) {
+		dev_hold(adapter->dev);
+		atomic_inc(&adapter->monitor_inject_ops);
+	} else {
+		adapter = NULL;
+	}
+	qdf_spin_unlock_bh(&hdd_ctx->hdd_adapter_lock);
+	return adapter;
+}
+
+static void hdd_inject_tx_release(struct hdd_adapter *adapter)
+{
+	dev_put(adapter->dev);
+	if (atomic_dec_and_test(&adapter->monitor_inject_ops))
+		wake_up(&hdd_inject_tx_wq);
+}
+
+static int hdd_inject_open(struct net_device *dev)
+{
+	/* Keep this STA unassociated and unavailable for Android IP traffic. */
+	return -EOPNOTSUPP;
+}
+
+static const struct net_device_ops wlan_inject_drv_ops = {
+	.ndo_open = hdd_inject_open,
+	.ndo_uninit = hdd_uninit,
+	.ndo_get_stats = hdd_get_stats,
+};
+
+static void hdd_mon_start_tx(struct hdd_adapter *adapter)
+{
+	wlan_hdd_netif_queue_control(adapter,
+				     WLAN_START_ALL_NETIF_QUEUE_N_CARRIER,
+				     WLAN_CONTROL_PATH);
+}
+
+static int hdd_inject_restart(struct hdd_context *hdd_ctx,
+			      struct hdd_adapter *adapter, bool rtnl_held)
+{
+	int ret;
+
+	WRITE_ONCE(adapter->monitor_injection_ready, false);
+	ret = hdd_start_adapter(adapter);
+	if (!ret) {
+		WRITE_ONCE(adapter->monitor_injection_ready, true);
+		return 0;
+	}
+
+	if (test_bit(SME_SESSION_OPENED, &adapter->event_flags))
+		hdd_stop_adapter(hdd_ctx, adapter);
+	hdd_deinit_adapter(hdd_ctx, adapter, rtnl_held);
+	return ret;
+}
+
+static void hdd_inject_stop(struct hdd_context *hdd_ctx)
+{
+	struct hdd_adapter *adapter;
+
+	qdf_spin_lock_bh(&hdd_ctx->hdd_adapter_lock);
+	adapter = hdd_find_inject_adapter_locked(hdd_ctx);
+	if (adapter) {
+		WRITE_ONCE(adapter->monitor_injection_ready, false);
+		dev_hold(adapter->dev);
+	}
+	qdf_spin_unlock_bh(&hdd_ctx->hdd_adapter_lock);
+
+	if (!adapter)
+		return;
+
+	wait_event(hdd_inject_tx_wq,
+		   atomic_read(&adapter->monitor_inject_ops) == 0);
+	/* unregister_netdevice() must not wait for our own dev_hold(). */
+	dev_put(adapter->dev);
+	wlan_hdd_release_intf_addr(hdd_ctx, adapter->mac_addr.bytes);
+	if (test_bit(SME_SESSION_OPENED, &adapter->event_flags))
+		hdd_stop_adapter(hdd_ctx, adapter);
+	hdd_deinit_adapter(hdd_ctx, adapter, true);
+	hdd_close_adapter(hdd_ctx, adapter, true);
+}
+
+static int hdd_inject_start(struct hdd_context *hdd_ctx)
+{
+	struct hdd_adapter *adapter;
+	u8 *mac_addr;
+	int ret;
+
+	QDF_BUG(rtnl_is_locked());
+	adapter = hdd_inject_get_adapter(hdd_ctx);
+	if (adapter) {
+		ret = READ_ONCE(adapter->monitor_injection_ready) ?
+			0 : hdd_inject_restart(hdd_ctx, adapter, true);
+		dev_put(adapter->dev);
+		if (ret)
+			hdd_inject_stop(hdd_ctx);
+		return ret;
+	}
+
+	mac_addr = wlan_hdd_get_intf_addr(hdd_ctx, QDF_STA_MODE);
+	if (!mac_addr)
+		return -ENOSPC;
+	adapter = hdd_open_adapter(hdd_ctx, QDF_STA_MODE, "wlan_inj%d",
+				   mac_addr, NET_NAME_UNKNOWN, true);
+	if (!adapter) {
+		wlan_hdd_release_intf_addr(hdd_ctx, mac_addr);
+		return -ENOMEM;
+	}
+	adapter->dev->netdev_ops = &wlan_inject_drv_ops;
+	atomic_set(&adapter->monitor_inject_ops, 0);
+	adapter->is_monitor_injection = true;
+	ret = hdd_inject_restart(hdd_ctx, adapter, true);
+	if (ret)
+		hdd_inject_stop(hdd_ctx);
+	return ret;
+}
+
+static netdev_tx_t __hdd_mon_hard_start_xmit(struct sk_buff *skb,
+					     struct net_device *dev)
+{
+	struct hdd_adapter *adapter = WLAN_HDD_GET_PRIV_PTR(dev);
+	struct hdd_context *hdd_ctx = WLAN_HDD_GET_CTX(adapter);
+	struct hdd_adapter *inject;
+	QDF_STATUS status;
+	u8 rate;
+	bool no_ack;
+	unsigned int frame_len;
+
+	if (wlan_hdd_validate_context(hdd_ctx) ||
+	    con_mode != QDF_GLOBAL_MONITOR_MODE ||
+	    hdd_mon_strip_radiotap(skb, &rate, &no_ack))
+		goto drop;
+
+	inject = hdd_inject_tx_acquire(hdd_ctx);
+	if (!inject)
+		goto drop;
+
+	frame_len = skb->len;
+	status = wma_inject_frame_via_vdev(cds_get_context(QDF_MODULE_ID_WMA),
+					   inject->session_id, skb->data,
+					   frame_len, rate, no_ack);
+	hdd_inject_tx_release(inject);
+	if (QDF_IS_STATUS_SUCCESS(status)) {
+		adapter->stats.tx_packets++;
+		adapter->stats.tx_bytes += frame_len;
+		dev_kfree_skb_any(skb);
+		return NETDEV_TX_OK;
+	}
+
+drop:
+	adapter->stats.tx_dropped++;
+	dev_kfree_skb_any(skb);
+	return NETDEV_TX_OK;
+}
+
+static netdev_tx_t hdd_mon_hard_start_xmit(struct sk_buff *skb,
+					   struct net_device *dev)
+{
+	netdev_tx_t ret;
+
+	cds_ssr_protect(__func__);
+	ret = __hdd_mon_hard_start_xmit(skb, dev);
+	cds_ssr_unprotect(__func__);
+
+	return ret;
+}
+
+/* Monitor mode uses packet sockets with radiotap + raw 802.11 frames. */
 static const struct net_device_ops wlan_mon_drv_ops = {
 	.ndo_open = hdd_mon_open,
 	.ndo_stop = hdd_stop,
 	.ndo_get_stats = hdd_get_stats,
+	.ndo_start_xmit = hdd_mon_hard_start_xmit,
 };
 
 /**
@@ -4926,7 +5157,8 @@ QDF_STATUS hdd_init_station_mode(struct hdd_adapter *adapter)
 	sme_set_vdev_ies_per_band(mac_handle, adapter->session_id);
 
 	hdd_roam_profile_init(adapter);
-	hdd_register_wext(adapter->dev);
+	if (!adapter->is_monitor_injection)
+		hdd_register_wext(adapter->dev);
 
 	hdd_conn_set_connection_state(adapter, eConnectionState_NotConnected);
 
@@ -4986,7 +5218,9 @@ error_wmm_init:
 	clear_bit(INIT_TX_RX_SUCCESS, &adapter->event_flags);
 	hdd_deinit_tx_rx(adapter);
 error_init_txrx:
-	hdd_unregister_wext(adapter->dev);
+	/* Injection open holds RTNL; its private STA never registers WEXT. */
+	if (!adapter->is_monitor_injection)
+		hdd_unregister_wext(adapter->dev);
 	QDF_BUG(!hdd_vdev_destroy(adapter));
 
 	return status;
@@ -6149,6 +6383,9 @@ QDF_STATUS hdd_stop_adapter_ext(struct hdd_context *hdd_ctx,
 	enum eSirMacReasonCodes reason = eSIR_MAC_IFACE_DOWN;
 
 	hdd_enter();
+
+	if (adapter->is_monitor_injection)
+		WRITE_ONCE(adapter->monitor_injection_ready, false);
 
 	if (adapter->device_mode == QDF_STA_MODE &&
 	    ucfg_pkt_capture_get_mode(hdd_ctx->psoc))
@@ -7384,6 +7621,15 @@ QDF_STATUS hdd_start_all_adapters(struct hdd_context *hdd_ctx)
 	hdd_enter();
 
 	hdd_for_each_adapter(hdd_ctx, adapter) {
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+		/* The injection STA stays administratively down after SSR. */
+		if (adapter->is_monitor_injection) {
+			if (hdd_get_conparam() == QDF_GLOBAL_MONITOR_MODE &&
+			    hdd_inject_restart(hdd_ctx, adapter, false))
+				hdd_err("Failed to restore monitor injection STA");
+			continue;
+		}
+#endif
 		if (!hdd_is_interface_up(adapter) &&
 		    adapter->device_mode != QDF_NDI_MODE)
 			continue;
@@ -7510,6 +7756,21 @@ QDF_STATUS hdd_start_all_adapters(struct hdd_context *hdd_ctx)
 	hdd_for_each_adapter(hdd_ctx, adapter) {
 		if (!hdd_is_interface_up(adapter))
 			continue;
+
+		/* Enable monitor TX only after restoring its injection STA. */
+#ifdef FEATURE_MONITOR_MODE_SUPPORT
+		if (adapter->device_mode == QDF_MONITOR_MODE &&
+		    hdd_get_conparam() == QDF_GLOBAL_MONITOR_MODE) {
+			struct hdd_adapter *inject;
+
+			inject = hdd_inject_get_adapter(hdd_ctx);
+			if (inject) {
+				if (READ_ONCE(inject->monitor_injection_ready))
+					hdd_mon_start_tx(adapter);
+				dev_put(inject->dev);
+			}
+		}
+#endif
 
 		if (adapter->device_mode == QDF_P2P_GO_MODE)
 			hdd_stop_p2p_go(adapter);
